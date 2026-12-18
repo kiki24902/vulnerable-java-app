@@ -13,6 +13,7 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.sql.*;
@@ -109,24 +110,47 @@ public class VulnerableController {
     @GetMapping("/exec")
     public Map<String, Object> executeCommand(@RequestParam String cmd) {
         Map<String, Object> response = new HashMap<>();
+
         try {
-            // Vulnerable: User input directly in shell command
+            List<String> allowedCmds = Arrays.asList(
+                "/usr/bin/ls",
+                "/usr/bin/cat"
+            );
+
+            if (!allowedCmds.contains(cmd)) {
+                response.put("success", false);
+                response.put("error", "Command not allowed");
+                return response;
+            }
+
             Process process = Runtime.getRuntime().exec(cmd);
-            BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
+
+            BufferedReader reader = new BufferedReader(
+                new InputStreamReader(process.getInputStream())
+            );
+
             StringBuilder output = new StringBuilder();
             String line;
+
             while ((line = reader.readLine()) != null) {
                 output.append(line).append("\n");
             }
+
             process.waitFor();
 
             response.put("success", true);
             response.put("output", output.toString());
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            response.put("error", "Command execution was interrupted");
+
+        } catch (IOException e) {
+            response.put("error", "Command execution failed");
         }
+
         return response;
-    }
+}
 
     // VULNERABILITY: Path Traversal (CWE-22)
     @GetMapping("/files")
@@ -134,7 +158,7 @@ public class VulnerableController {
         Map<String, Object> response = new HashMap<>();
         try {
             // Vulnerable: No sanitization of file path
-            String filePath = System.getProperty("user.dir") + "/uploads/" + filename;
+            String filePath = System.getProperty("user.dir") + "/uploads/" + filename;    // Issue 2
             String content = new String(Files.readAllBytes(Paths.get(filePath)));
             response.put("content", content);
         } catch (IOException e) {
@@ -144,30 +168,67 @@ public class VulnerableController {
     }
 
     // VULNERABILITY: Unrestricted File Upload (CWE-434)
-    @PostMapping("/upload")
-    public Map<String, Object> uploadFile(@RequestParam("file") String fileContent,
-                                          @RequestParam("filename") String filename) {
-        Map<String, Object> response = new HashMap<>();
-        try {
-            // Vulnerable: No file type validation, no size limits
-            String uploadPath = System.getProperty("user.dir") + "/uploads/" + filename;
-            Files.write(Paths.get(uploadPath), fileContent.getBytes());
+    
+@PostMapping("/upload")
+public Map<String, Object> uploadFile(@RequestParam("file") String fileContent,
+                                      @RequestParam("filename") String filename) {
+    Map<String, Object> response = new HashMap<>();
+    try {
+        Path uploadDirectory = Paths.get(
+            System.getProperty("user.dir"), "uploads"
+        );
 
-            response.put("success", true);
-            response.put("filename", filename);
-            response.put("path", uploadPath);
-        } catch (IOException e) {
-            response.put("error", e.getMessage());
+        Files.createDirectories(uploadDirectory);
+        uploadDirectory = uploadDirectory.toRealPath();
+
+        if (filename == null || filename.isBlank() ||
+            filename.contains("/") || filename.contains("\\") ||
+            filename.equals(".") || filename.equals("..")) {
+            response.put("error", "Invalid filename");
+            return response;
         }
-        return response;
+
+        Path uploadPath = uploadDirectory.resolve(filename).normalize();
+
+        if (!uploadPath.startsWith(uploadDirectory)) {
+            response.put("error", "Invalid file path");
+            return response;
+        }
+
+        if (Files.exists(uploadPath)) {
+            Path realPath = uploadPath.toRealPath();
+
+            if (!realPath.startsWith(uploadDirectory) ||
+                !Files.isRegularFile(realPath)) {
+                response.put("error", "Invalid file path");
+                return response;
+            }
+        }
+
+        Files.write(
+            uploadPath,
+            fileContent.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        );
+
+        response.put("success", true);
+        response.put("filename", filename);
+
+    } catch (IOException | java.nio.file.InvalidPathException e) {
+        response.put("error", "File could not be uploaded");
     }
+
+    return response;
+}
+
 
     // VULNERABILITY: Cross-Site Scripting (XSS) (CWE-79)
+    
     @GetMapping("/search")
     public String search(@RequestParam String query) {
-        // Vulnerable: Reflects user input without sanitization
-        return "<h1>Search Results for: " + query + "</h1>";
+        String safeQuery = org.springframework.web.util.HtmlUtils.htmlEscape(query);
+        return "<h1>Search Results for: " + safeQuery + "</h1>";
     }
+
 
     // VULNERABILITY: Server-Side Request Forgery (SSRF) (CWE-918)
     @GetMapping("/proxy")
@@ -212,22 +273,22 @@ public class VulnerableController {
     }
 
     // VULNERABILITY: Insecure Deserialization (CWE-502)
+    
     @PostMapping("/deserialize")
     public Map<String, Object> deserialize(@RequestBody byte[] data) {
         Map<String, Object> response = new HashMap<>();
         try {
-            // Vulnerable: Deserializing untrusted data
-            ByteArrayInputStream bis = new ByteArrayInputStream(data);
-            ObjectInputStream ois = new ObjectInputStream(bis);
-            Object obj = ois.readObject();
-            ois.close();
+            ObjectMapper mapper = new ObjectMapper();
+            Map<?, ?> obj = mapper.readValue(data, Map.class);
 
             response.put("result", obj.toString());
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
+
+        } catch (IOException e) {
+            response.put("error", "Invalid JSON data");
         }
         return response;
     }
+
 
     // VULNERABILITY: Missing Authentication (CWE-862)
     @DeleteMapping("/admin/users/{userId}")
@@ -338,11 +399,25 @@ public class VulnerableController {
     }
 
     // VULNERABILITY: Open Redirect (CWE-601)
+    
     @GetMapping("/redirect")
-    public void redirect(@RequestParam String url, HttpServletResponse response) throws IOException {
-        // Vulnerable: No validation of redirect URL
+    public void redirect(@RequestParam String url,
+                        HttpServletResponse response) throws IOException {
+
+        List<String> allowedUrls = Arrays.asList(
+            "/api/search",
+            "/api/files"
+        );
+
+        if (url == null || !allowedUrls.contains(url)) {
+            response.sendError(HttpServletResponse.SC_BAD_REQUEST,
+                            "Invalid redirect URL");
+            return;
+        }
+
         response.sendRedirect(url);
     }
+
 
     // VULNERABILITY: Information Disclosure through Error Messages (CWE-209)
     @GetMapping("/error-test")
